@@ -11,7 +11,7 @@ from app.database import SessionLocal
 from app.models import User, Role
 
 
-EXCEL_FILE = Path("./students.xlsx")
+EXCEL_FILE = Path("./students-v11.xls")
 
 ALGORITHM = "HS256"
 

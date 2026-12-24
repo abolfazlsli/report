@@ -1,11 +1,12 @@
-"""Create the admin account and (optionally) demo data.
-
-    python -m app.seed          # admin + demo data
-    python -m app.seed --bare   # admin only
-"""
-
 import random
 import sys
+import argparse
+import os
+import getpass
+import tempfile
+from contextlib import contextmanager
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 from datetime import date, timedelta
 
 from pathlib import Path
@@ -48,15 +49,13 @@ def get_or_create_user(db, username, full_name, role, password):
 
 
 
-def import_students(db):
-    excel_file = Path(__file__).resolve().parent / "students.xlsx"
+def import_students(db, excel_file):
 
     print("Excel path:", excel_file)
     print("Excel exists:", excel_file.exists())
 
     if not excel_file.exists():
-        print("Students Excel not found!")
-        return
+        raise FileNotFoundError(excel_file)
 
     workbook = load_workbook(
         excel_file,
@@ -91,7 +90,7 @@ def import_students(db):
             row = list(row)
 
             print(f"\n--- ROW {row_number} ---")
-            print("RAW:", row)
+
 
             if len(row) < 8:
                 row += [None] * (8 - len(row))
@@ -109,9 +108,9 @@ def import_students(db):
 
             national_code = normalize_code(national_code)
 
-            print("CODE:", repr(national_code))
-            print("FIRST:", repr(first_name))
-            print("LAST:", repr(last_name))
+
+
+
 
             if not national_code:
                 print("SKIP REASON: national_code is empty")
@@ -167,7 +166,7 @@ def import_students(db):
             db.flush()
 
             inserted += 1
-            print("SUCCESS:", full_name)
+
 
     except Exception as e:
         print("IMPORT ERROR:", repr(e))
@@ -181,6 +180,71 @@ def import_students(db):
     print("Skipped:", skipped)
 
 
+
+def delete_students_from_excel(db, excel_file):
+
+    if not excel_file.exists():
+        raise FileNotFoundError(excel_file)
+
+    workbook = load_workbook(
+        excel_file,
+        read_only=True,
+        data_only=True,
+    )
+
+    sheet = workbook.active
+
+    deleted = 0
+    not_found = 0
+    seen = set()
+
+    def normalize_code(value):
+        if value is None:
+            return None
+
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+
+        return str(value).strip()
+
+    try:
+        for row in sheet.iter_rows(min_row=2, values_only=True):
+            if not row:
+                continue
+
+            national_code = normalize_code(row[0])
+
+            if not national_code or national_code in seen:
+                continue
+
+            seen.add(national_code)
+
+            student = db.scalar(
+                select(User).where(
+                    User.national_code == national_code,
+                    User.role == Role.student
+                )
+            )
+
+            if not student:
+                not_found += 1
+                continue
+
+            db.delete(student)
+            deleted += 1
+
+        db.flush()
+
+    except Exception as e:
+        print("DELETE ERROR:", repr(e))
+        raise
+
+    finally:
+        workbook.close()
+
+    print("\n========== DELETE RESULT ==========")
+    print("Deleted:", deleted)
+    print("Not found:", not_found)
 
 
 def add_scores(db, enrollment, class_subject, teacher, start: date, count: int, rng):
@@ -297,26 +361,69 @@ def seed_demo(db):
 
 
 
+@contextmanager
+def excel_source(source):
+    if urlsplit(source).scheme in ("http", "https"):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "students.xlsx"
+            with urlopen(source, timeout=30) as response, path.open("wb") as out:
+                total = 0
+                while chunk := response.read(65536):
+                    total += len(chunk)
+                    if total > 50 * 1024 * 1024:
+                        raise ValueError("Excel download exceeds 50 MB")
+                    out.write(chunk)
+            yield path
+    else:
+        path = Path(source).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        yield path
+
+
 def main():
-    init_schema()
+    parser = argparse.ArgumentParser(description="School database management")
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--create-admin", action="store_true", help="Create admin account")
+    actions.add_argument("--insert-students", metavar="FILE_OR_URL", help="Import students from Excel")
+    actions.add_argument("--drop-students", metavar="FILE_OR_URL", help="Delete students matching Excel national codes")
+    parser.add_argument("--yes", action="store_true", help="Skip deletion confirmation")
+    args = parser.parse_args()
 
-    with SessionLocal() as db:
-        get_or_create_user(
-            db,
-            "admin",
-            "مدیر سامانه",
-            Role.admin,
-            "admin123",
-        )
-
-        if "--bare" not in sys.argv:
-            seed_demo(db)
-            import_students(db)
-
-        db.commit()
-
-    print("Done. Admin login: admin / admin123")
+    try:
+        if args.create_admin:
+            password = os.environ.get("ADMIN_PASSWORD") or getpass.getpass("Admin password: ")
+            if len(password) < 12:
+                raise ValueError("Admin password must contain at least 12 characters")
+            init_schema()
+            with SessionLocal() as db, db.begin():
+                existing = db.scalar(select(User).where(User.username == "admin"))
+                if existing is not None:
+                    if existing.role != Role.admin:
+                        raise ValueError("Username admin belongs to a non-admin account")
+                    print("Admin already exists; password unchanged.")
+                else:
+                    get_or_create_user(db, "admin", "مدیر سامانه", Role.admin, password)
+                    print("Admin created.")
+        else:
+            source = args.insert_students or args.drop_students
+            with excel_source(source) as path:
+                if args.drop_students and not args.yes:
+                    if input("Delete matching student accounts? [y/N]: ").strip().lower() != "y":
+                        print("Cancelled.")
+                        return 0
+                init_schema()
+                with SessionLocal() as db, db.begin():
+                    if args.insert_students:
+                        import_students(db, path)
+                    else:
+                        delete_students_from_excel(db, path)
+        print("Done.")
+        return 0
+    except Exception as exc:
+        print(f"Operation failed: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
