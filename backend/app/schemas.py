@@ -49,7 +49,7 @@ class UserCreate(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
     password: str = Field(min_length=4)
     role: Role
-    scope_id : str
+    # scope_id : str
     national_code: str | None = None
 
 
